@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 
@@ -34,7 +35,13 @@ type validateReport struct {
 }
 
 func versionString() string {
-	return fmt.Sprintf("sagactl %s", Version)
+	v := Version
+	if v == "v0.1.0-alpha" {
+		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			v = info.Main.Version
+		}
+	}
+	return fmt.Sprintf("sagactl %s", v)
 }
 
 func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
