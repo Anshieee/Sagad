@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/verify"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -309,10 +310,81 @@ spec:
 }
 
 func TestVerifyStripeTestMode(t *testing.T) {
-	key := os.Getenv("SAGAD_STRIPE_TEST_KEY")
-	if key == "" || !strings.HasPrefix(key, "sk_test_") {
-		t.Skip("SAGAD_STRIPE_TEST_KEY (sk_test_...) not set")
+	key := strings.TrimSpace(os.Getenv("SAGAD_STRIPE_TEST_KEY"))
+	if key == "" {
+		t.Skip("SAGAD_STRIPE_TEST_KEY not set")
 	}
-	// Env-gated placeholder creating and deleting a Stripe test customer when live key is provided.
-	t.Log("Stripe test mode key detected; configure test manifest to run against api.stripe.com")
+	if strings.HasPrefix(key, "sk_live_") {
+		t.Fatalf("refusing to run live sandbox test with sk_live_ key")
+	}
+	if !strings.HasPrefix(key, "sk_test_") {
+		t.Fatalf("SAGAD_STRIPE_TEST_KEY must start with sk_test_")
+	}
+
+	start := time.Now()
+	client := &http.Client{Timeout: 15 * time.Second}
+
+	// Create disposable Stripe test customer.
+	createReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		"https://api.stripe.com/v1/customers",
+		strings.NewReader("description=sagad-verify-sandbox-ephemeral"))
+	if err != nil {
+		t.Fatalf("build create customer request: %v", err)
+	}
+	createReq.Header.Set("Authorization", "Bearer "+key)
+	createReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := client.Do(createReq)
+	if err != nil {
+		t.Fatalf("create Stripe test customer: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		t.Fatalf("create Stripe test customer returned HTTP %d", resp.StatusCode)
+	}
+	var cust struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&cust); err != nil || cust.ID == "" {
+		t.Fatalf("decode Stripe test customer failed: err=%v id=%q", err, cust.ID)
+	}
+	t.Logf("Created disposable Stripe test customer: %s", cust.ID)
+
+	t.Cleanup(func() {
+		delReq, delErr := http.NewRequestWithContext(context.Background(), http.MethodDelete,
+			"https://api.stripe.com/v1/customers/"+cust.ID, nil)
+		if delErr != nil {
+			t.Logf("cleanup request error for %s: %v", cust.ID, delErr)
+			return
+		}
+		delReq.Header.Set("Authorization", "Bearer "+key)
+		delResp, doErr := client.Do(delReq)
+		if doErr != nil {
+			t.Logf("cleanup DELETE error for %s: %v", cust.ID, doErr)
+			return
+		}
+		_ = delResp.Body.Close()
+		t.Logf("Cleaned up disposable Stripe test customer: %s (HTTP %d)", cust.ID, delResp.StatusCode)
+	})
+
+	manifestPath := filepath.Join("..", "..", "..", "compensators", "stripe", "customer_balance_credit.yaml")
+	report, err := verify.Run(context.Background(), verify.Options{
+		Mode:             verify.ModeManifest,
+		ManifestPath:     manifestPath,
+		TargetURL:        "https://api.stripe.com",
+		StripeTestKeyEnv: "SAGAD_STRIPE_TEST_KEY",
+		Input: map[string]any{
+			"customer_id":  cust.ID,
+			"amount_cents": 4500,
+			"currency":     "usd",
+			"reason":       "sagad live sandbox verification",
+		},
+	})
+	if err != nil {
+		t.Fatalf("live Stripe verify failed: %v", err)
+	}
+	t.Logf("Live Stripe verify completed in %s for %s:\n%s", time.Since(start).Round(time.Millisecond), cust.ID, report.FormatTable())
+	if !report.AllPassed {
+		t.Fatalf("expected live Stripe verify AllPassed=true, got passed=%d failed=%d unverified=%d",
+			report.Passed, report.Failed, report.Unverified)
+	}
 }

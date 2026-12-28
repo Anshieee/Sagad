@@ -190,6 +190,9 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	if err != nil {
 		return nil, fmt.Errorf("%w: read mcp response: %w", ErrIndeterminateOutcome, err)
 	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w: %w: mcp http %d from %s", ErrPermissionDenied, ErrNonRetryable, resp.StatusCode, renderedURL)
+	}
 	if resp.StatusCode >= 400 {
 		if isRetryableHTTPStatus(m, resp.StatusCode) {
 			return nil, &retryableStatusError{code: resp.StatusCode, msg: fmt.Sprintf("mcp http %d from %s", resp.StatusCode, renderedURL)}
@@ -204,7 +207,9 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(respBody, &rpcResp); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(respBody))
+	dec.UseNumber()
+	if err := dec.Decode(&rpcResp); err != nil {
 		return nil, fmt.Errorf("%w: invalid mcp json response: %v", ErrNonRetryable, err)
 	}
 	if rpcResp.Error != nil {
@@ -225,9 +230,11 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	} else {
 		extracted = payload
 	}
+	rawExtracted, _ := json.Marshal(payload)
 	return &ExecResult{
 		Extracted:       extracted,
 		StatusCode:      resp.StatusCode,
+		RawBody:         rawExtracted,
 		RedactedSummary: map[string]any{"phase": phase, "tool": toolName, "status_code": resp.StatusCode},
 	}, nil
 }

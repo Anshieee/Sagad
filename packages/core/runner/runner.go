@@ -29,6 +29,8 @@ var (
 	// ErrGuardViolation signals that a manifest's spec.reversibilityGuard condition
 	// evaluated false before compensation (e.g., credit consumed by a finalized invoice).
 	ErrGuardViolation = errors.New("runner: reversibility guard violated")
+	// ErrPermissionDenied signals an HTTP 401/403 authorization failure during target execution.
+	ErrPermissionDenied = errors.New("runner: permission denied")
 )
 
 // IsProvenNonDispatchedError reports whether err proves a mutation was never
@@ -59,6 +61,7 @@ type ExecResult struct {
 	StatusCode      int            `json:"status_code,omitempty"`
 	RowsAffected    int64          `json:"rows_affected,omitempty"`
 	RedactedSummary map[string]any `json:"redacted_summary,omitempty"`
+	RawBody         []byte         `json:"-"`
 }
 
 // Driver executes OCS operations for a specific backend (http, postgres).
@@ -211,11 +214,15 @@ func scrubErr(err error, secretVal string) error {
 		}
 	}
 	msg = string(audit.ScrubSecrets([]byte(msg)))
-	// Preserve sentinel errors for errors.Is checks while guaranteeing scrubbed text.
-	for _, s := range []error{ErrDriftDetected, ErrGuardViolation, ErrSSRFBlocked, ErrSecretNotFound, ErrUnsupportedDriver, ErrNonRetryable, ErrIndeterminateOutcome} {
+	// Preserve all matching sentinel errors for errors.Is checks while guaranteeing scrubbed text.
+	var matched []error
+	for _, s := range []error{ErrPermissionDenied, ErrDriftDetected, ErrGuardViolation, ErrSSRFBlocked, ErrSecretNotFound, ErrUnsupportedDriver, ErrNonRetryable, ErrIndeterminateOutcome} {
 		if errors.Is(err, s) {
-			return fmt.Errorf("%w: %s", s, msg)
+			matched = append(matched, s)
 		}
+	}
+	if len(matched) > 0 {
+		return fmt.Errorf("%w: %s", errors.Join(matched...), msg)
 	}
 	return errors.New(msg)
 }

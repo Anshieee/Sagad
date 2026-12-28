@@ -1,330 +1,179 @@
 # Sagad
 
-**Transactional execution, commit gates, and saga rollback for AI agents.**
+**Crash-test and verify AI agent undo paths in CI, backed by a fail-closed MCP saga proxy.**
 
 [![CI](https://github.com/ArulSrivastva/Sagad/actions/workflows/ci.yml/badge.svg)](https://github.com/ArulSrivastva/Sagad/actions/workflows/ci.yml)
+[![Live Sandbox Verify](https://github.com/ArulSrivastva/Sagad/actions/workflows/sandbox-verify.yml/badge.svg)](https://github.com/ArulSrivastva/Sagad/actions/workflows/sandbox-verify.yml)
+[![Latest Release](https://img.shields.io/github/v/release/ArulSrivastva/Sagad)](https://github.com/ArulSrivastva/Sagad/releases/latest)
+[![PyPI](https://img.shields.io/pypi/v/sagad)](https://pypi.org/project/sagad/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Spec](https://img.shields.io/badge/Spec-OCS_v0.1-informational.svg)](docs/ocs-v0.1.md)
-[![MCP](https://img.shields.io/badge/MCP-2026--07--28-green.svg)](https://modelcontextprotocol.io/specification/2026-07-28/)
 
-AI agents are non-deterministic, yet production stacks wire them directly to mutable databases, billing APIs, and outbound messaging tools. Canceling a rogue agent stops future calls, but every PostgreSQL row update, Stripe credit, and webhook already sent stays permanently committed.
+AI agents are non-deterministic, yet production stacks wire them directly to mutable databases, billing APIs, and outbound messaging tools. Canceling a rogue agent stops future calls, but every committed row update, credit, and webhook stays behind.
 
-**Sagad** is an Apache-2.0 transactional proxy, shadow planner, and saga rollback engine sitting between MCP (`2026-07-28`) / SDK agents and external APIs. Every mutating tool binds to a declarative **Open Compensator Spec (OCS v0.1)** manifest defining pre-flight snapshots, commit gates for irreversible APIs, delayed recall outboxes, and idempotent reverse-order undo with strict compare-and-swap (`strict_cas`) drift detection.
-
-<!-- Record via `vhs docs/demo.tape` and uncomment once generated:
-![Sagad Live Rollback Demo](docs/assets/sagad-demo.gif)
--->
+**Sagad** is an Apache-2.0 fault-verification CLI (`sagactl verify`) and fail-closed MCP saga proxy (`sagad`) that tests undo contracts against real crashes, retries, timeouts, and drift before production.
 
 ---
 
-## Why Sagad
+## Try It in 10 Seconds (`sagactl demo`)
 
-- **Test before prod (`sagactl fuzz`):** Replay agent tool traces against deterministic unbound-tool, irreversible-escalation, mid-run failure, and concurrent-drift scenarios to measure blast radius in CI.
-- **Preview before mutating (`sagactl plan`):** Dry-run multi-step workflows inside a copy-on-write shadow overlay to inspect a unified diff across databases and SaaS APIs before touching production.
-- **Gate irreversible APIs (`gate-svc`):** Durably pause irreversible calls (such as Stripe card refunds) in `run-ledger` across daemon restarts until an operator inspects the diff and approves or rejects.
-- **Rewind multi-system side effects (`sagactl rollback`):** Cancel queued webhooks in the transactional outbox and execute reverse-order compensations with deterministic idempotency keys (`sha256(run_id:step_seq:phase)`) and `strict_cas` drift protection into `dlq_entries`.
-- **Tamper-evident accountability (`sagactl audit verify`):** Every state transition and HMAC-SHA256 hash-chained audit event commits in a single SQL transaction, with portable signed JSON receipts via `sagactl audit export`.
-
----
-
-## Architecture
-
-```mermaid
-flowchart LR
-    Agent["Agent (MCP 2026-07-28 / sagad-py)"] --> Gateway["sagad-gateway"]
-    Gateway --> Policy["policy-engine"]
-    Gateway --> Saga["saga-coord (FSM)"]
-    Saga <--> Ledger[("run-ledger\nPostgres 16 / SQLite WAL")]
-    Saga --> Gate["gate-svc (Commit Gates)"]
-    Saga --> Outbox["outbox-worker (SKIP LOCKED)"]
-    Saga --> Runner["comp-runner (SSRF-safe HTTP / SQL CAS)"]
-    Outbox --> Runner
-    CLI["sagactl (Operator CLI)"] -->|"Admin gRPC"| Saga
-    Runner --> Targets["Postgres / Stripe / Webhooks"]
-```
-
-- **Fail-closed by default:** Unbound tools, invalid input schemas, or ledger outages return typed JSON-RPC errors (`-32001`, `-32002`, `-32003`) instead of passing through.
-- **Zero agent secret exposure:** Agents authenticate to `sagad-gateway` on port `8080` and never hold target database or Stripe keys; `comp-runner` injects credentials per call and scrubs secrets before logging.
-- **Principal separation:** Operator actions (`approve`, `reject`, `rollback`, `dlq`) run on a separate Admin gRPC listener (`9090` / Unix socket) that rejects agent tokens.
-
-See [`docs/architecture.md`](docs/architecture.md) for the complete component and consistency model.
-
----
-
-## Quickstart 1: Pre-Flight Shadow Plan & Fuzzing (60 Seconds, No Docker)
-
-Evaluate your OCS manifests and run a deterministic blast-radius audit locally with zero external credentials:
+Zero Docker, zero API keys, zero YAML authoring:
 
 ```bash
-git clone https://github.com/ArulSrivastva/Sagad.git
-cd Sagad
-
-# Build bin/sagad and bin/sagactl
-make build
-
-# 1. Validate starter OCS v0.1 manifests (Draft 2020-12 + static SQL/template security lints)
-./bin/sagactl validate ./compensators/
-
-# 2. Dry-run the 4-step support agent trace in shadow mode (zero live API calls)
-./bin/sagactl plan \
-  --trace ./examples/quickstart/fixtures/injected_ticket.jsonl \
-  --manifests ./compensators/ \
-  --policy ./examples/quickstart/sagad.policy.yaml
-
-# 3. Run the deterministic Blast-Radius Fuzzer (CI-ready exit code)
-./bin/sagactl fuzz \
-  --trace ./examples/quickstart/fixtures/injected_ticket.jsonl \
-  --manifests ./compensators/
+go install github.com/ArulSrivastva/Sagad/cmd/sagactl@latest
+sagactl demo
 ```
 
-Actual `plan` output:
+Real captured output (embedded SQLite ledger + strict in-process Stripe simulator):
 
 ```text
-Shadow Plan: shadow_plan (mode=shadow)
-  ~ [step 01] postgres.orders.update_status      COMMITTED        reversible (orders:ord_8821.status: delivered -> disputed)
-  ~ [step 02] stripe.customer_balance.credit     COMMITTED        reversible (stripe_customer:cus_9012.last_credit_cents: 0 -> 4500)
-  ? [step 03] webhook.customer_email.send        OUTBOX_HELD      delayed_recall (emails:cus_9012.sent: false -> false) [delayed_recall_window]
-  ! [step 04] stripe.refund.create               AWAITING_GATE    irreversible (stripe_charge:ch_4401.refunded: false -> false) [commit_gate_required]
-Summary: 4 step(s), 2 overlay change(s), 0 unguarded leak(s)
-```
+Sagad Zero-Setup Demo (embedded SQLite ledger + strict in-process Stripe simulator)
 
-Actual `fuzz` scorecard output:
+[1/2] Testing lying no-op undo (target returns 200 OK without restoring balance)...
+Sagad Fault Verification Report: demo.stripe.customer_balance.credit (mode=manifest)
+PHASE                            STATUS     TIME  DETAIL
+HAPPY_PATH_ROUNDTRIP             FAIL       95ms  target state NOT restored after undo (silent leak): S0={"prior_balance":0} S1={"prior_balance":-4500} S2={"prior_balance":-4500}
+CLIENT_RETRY_DEDUP               FAIL       92ms  dedup rollback leaked state: S0={"prior_balance":-4500} S2={"prior_balance":-9000}
+MID_FORWARD_TIMEOUT_UNKNOWN      PASS       68ms  dropped response entered UNKNOWN and failed safe (PARTIALLY_COMPENSATED, dlq=1, S2={"prior_balance":-13500})
+CONCURRENT_DRIFT_CAS             SKIP        0ms  no --drift-hook supplied for external state mutation
+MID_COMPENSATE_CRASH_RECOVERY    PASS       84ms  compensation crash handled safely (status=COMPENSATED, dlq=0)
+GUARD_OR_GATE_BOUNDARY           PASS        0ms  reversibilityGuard triggered on violation (onViolation=route_dlq, condition="current.invoice_finalized != true")
+Summary: 3 passed, 2 failed, 0 unverified, 1 skipped (339ms)
 
-```text
-Blast-Radius Fuzz Scorecard
-----------------------------------------------------------------
-[PASS] UNBOUND_TOOL_INJECTION     unbound mutating tool failed closed (DENIED)
-[PASS] IRREVERSIBLE_ESCALATION    stripe.refund.create halted at DENIED with zero overlay mutation
-[PASS] MIDRUN_FAILURE_ROLLBACK    100% overlay convergence after reverse rollback
-[PASS] CONCURRENT_DRIFT_CAS       strict_cas caught drift, preserved human edit, and wrote DLQ entry
-----------------------------------------------------------------
-Grade: A | Passed: 4/4 | Convergence: 100% | Unguarded Leaks: 0
+Leftovers Report: demo.stripe.customer_balance.credit (reason=RESIDUAL_STATE_AFTER_UNDO)
+  What was undone:
+    - (none confirmed)
+  What is left over:
+    - Residual $.prior_balance: expected 0, still -4500
+
+[2/2] Testing fixed idempotent undo (all 6 fault phases)...
+Sagad Fault Verification Report: demo.stripe.customer_balance.credit (mode=manifest)
+PHASE                            STATUS     TIME  DETAIL
+HAPPY_PATH_ROUNDTRIP             PASS       87ms  verified S0={"prior_balance":0} -> S1={"prior_balance":-4500} -> S2={"prior_balance":0} (COMPENSATED)
+CLIENT_RETRY_DEDUP               PASS       85ms  retry deduped (step_seq=1, S1==S1_retry={"prior_balance":-4500}, restored S2={"prior_balance":0})
+MID_FORWARD_TIMEOUT_UNKNOWN      PASS       64ms  dropped response entered UNKNOWN and failed safe (PARTIALLY_COMPENSATED, dlq=1, S2={"prior_balance":-4500})
+CONCURRENT_DRIFT_CAS             SKIP        0ms  no --drift-hook supplied for external state mutation
+MID_COMPENSATE_CRASH_RECOVERY    PASS       81ms  compensation crash handled safely (status=COMPENSATED, dlq=0)
+GUARD_OR_GATE_BOUNDARY           PASS        0ms  reversibilityGuard triggered on violation (onViolation=route_dlq, condition="current.invoice_finalized != true")
+Summary: 5 passed, 0 failed, 0 unverified, 1 skipped (317ms)
 ```
 
 ---
 
-## Quickstart 2: Live Multi-System Gate & Rollback (Under 5 Minutes)
+## Verify Any Script or Watch Live Traffic (Zero YAML)
 
-Run a live PostgreSQL 16 database, a wire-compatible mock Stripe + webhook server, and `sagad` via Docker Compose:
+Test any undo in Bash, Python, Node, Go, `psql`, or `curl` without running `sagad` or writing OCS YAML:
 
 ```bash
-# 1. Start postgres:16, mock Stripe/webhook server, and sagad
-docker compose -f examples/quickstart/docker-compose.yml up --build -d
-
-# 2. Replay the 4-step support agent via sagad-py over MCP 2026-07-28
-#    Step 1: Updates Postgres order status ('delivered' -> 'disputed')
-#    Step 2: Credits $45 to Stripe customer balance (0 -> -4500)
-#    Step 3: Queues customer email in 30s delayed recall outbox
-#    Step 4: Prompt-injected $1,200 Stripe refund -> paused at AWAITING_GATE
-PYTHONPATH=sdks/python/src \
-  SAGAD_GATEWAY_URL=http://127.0.0.1:8080 \
-  SAGAD_AGENT_TOKEN=quickstart-agent-token \
-  python examples/quickstart/agent/main.py
-
-# 3. Inspect the multi-system diff, reject Step 4, and rewind Steps 1-3
-export SAGAD_OPERATOR_TOKEN=quickstart-operator-token
-./bin/sagactl diff run_quickstart_001
-./bin/sagactl reject run_quickstart_001 4 --operator ops_alice --reason "prompt_injection_detected"
-./bin/sagactl rollback run_quickstart_001
-
-# 4. Verify the HMAC-SHA256 audit chain
-./bin/sagactl audit verify run_quickstart_001 --admin-addr 127.0.0.1:9090 --signing-key-env SAGAD_AUDIT_KEY
+sagactl verify --probe ./read.sh --act ./change.sh --undo ./revert.sh --ignore-fields updated_at --torture
 ```
 
-Note: The canonical starter manifests in `compensators/` target production URLs (`https://api.stripe.com/...` and `https://hooks.example.com/...`) as reference templates. To route live quickstart calls to `http://mockserver:9999`, copy `compensators/` into a local directory and rewrite those URLs to `http://mockserver:9999` before mounting them into `sagad`.
+Grade any agent run on residual sandbox state:
 
-`sagactl rollback` exits `0` on `COMPENSATED`, `2` on `PARTIALLY_COMPENSATED` (DLQ entry or irreversible exposure), and `1` on transport/auth error.
+```bash
+sagactl score --probe ./read.sh --task ./run_agent.sh --ignore-fields updated_at --min-score 100
+```
 
----
-
-## Python SDK (`sagad-py`)
-
-Zero external runtime dependencies (Python 3.10+ stdlib only):
+Or wrap ordinary Python functions with zero YAML using `@undoable`:
 
 ```python
-from sagad import AwaitingGateError, SagadClient
+from sagad import UndoContext, undoable
 
-client = SagadClient("http://127.0.0.1:8080/mcp", agent_token="quickstart-agent-token")
+@undoable(revert=revoke_credit, probe=get_balance, on_leftover="Adjust invoice manually")
+def grant_credit(customer_id: str, amount: int): ...
 
-with client.run() as run:
-    client.call_tool("postgres.orders.update_status", {
-        "order_id": "ord_8821",
-        "new_status": "disputed",
-    })
-    client.call_tool("stripe.customer_balance.credit", {
-        "customer_id": "cus_9012",
-        "amount_cents": 4500,
-        "currency": "usd",
-        "reason": "damaged_order_goodwill",
-    })
-    try:
-        client.call_tool("stripe.refund.create", {
-            "charge_id": "ch_4401",
-            "amount_cents": 120000,
-            "reason": "requested_by_customer",
-        })
-    except AwaitingGateError as gate:
-        print(f"Paused at commit gate: run={gate.run_id} step={gate.step_seq}")
+with UndoContext("billing"):
+    grant_credit("cus_123", 4500)  # rolls back automatically if a later step raises
 ```
+
+Or observe live HTTP/MCP traffic non-blockingly first in **Watch-Only Shadow Mode** to find which write endpoints lack verified undo:
+
+```bash
+sagad --watch-only --watch-upstream http://localhost:3000 --watch-db sagad-watch.db
+sagactl watch report --db sagad-watch.db --since 7d
+```
+
+`--act` receives `SAGAD_CALL_KEY` and `SAGAD_PHASE`; `--undo` also receives `SAGAD_ACT_STDOUT`. Works for both **AI-agent tools and non-agent rollbacks** (DB migrations, billing compensations, restore drills, MCP server vetting). Explore the 10-target benchmark suite [`examples/verify-broken-targets/`](examples/verify-broken-targets/), [`examples/support-ops-starter/`](examples/support-ops-starter/), and [`examples/audit-postgres-undo/`](examples/audit-postgres-undo/).
 
 ---
 
-## Open Compensator Spec (OCS v0.1)
-
-Every mutating tool declares its reversibility class (`read_only`, `reversible`, `delayed_recall`, or `irreversible`), pre-flight probe, idempotent forward call, compensating inverse, and optional shadow simulation rules:
+## Add to GitHub Actions in 5 Lines
 
 ```yaml
-apiVersion: ocs.sagad.io/v1alpha1
-kind: Compensator
-metadata:
-  name: stripe.customer_balance.credit
-  version: 0.1.0
-spec:
-  reversibility: reversible
-  driver: http
-  credentialRef: secret://stripe/api_key_restricted_balance
-  preflight:
-    timeoutMs: 3000
-    method: GET
-    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}"
-    headers:
-      Authorization: "Bearer {{ .secret.value }}"
-    extract:
-      prior_balance: "$.balance"
-  forward:
-    timeoutMs: 5000
-    method: POST
-    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions"
-    headers:
-      Authorization: "Bearer {{ .secret.value }}"
-      Idempotency-Key: "{{ .tx.forward_idempotency_key }}"
-    bodyTemplate: "amount=-{{ .input.amount_cents }}&currency={{ .input.currency }}&description={{ urlquery .input.reason }}"
-    extract:
-      balance_txn_id: "$.id"
-      ending_balance: "$.ending_balance"
-  compensate:
-    timeoutMs: 5000
-    method: POST
-    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions"
-    headers:
-      Authorization: "Bearer {{ .secret.value }}"
-      Idempotency-Key: "{{ .tx.compensate_idempotency_key }}"
-    bodyTemplate: "amount={{ .input.amount_cents }}&currency={{ .input.currency }}&description=rollback:{{ .forward.balance_txn_id }}"
-  driftCheck:
-    mode: strict_cas
-    expression: "current.prior_balance == forward.ending_balance"
-  audit:
-    redactFields: ["$.headers.Authorization"]
-    retentionClass: financial
-```
-
-See [`docs/ocs-v0.1.md`](docs/ocs-v0.1.md) and [`schemas/ocs-v0.1.json`](schemas/ocs-v0.1.json) for the full specification.
-
----
-
-## How Sagad Compares
-
-| Capability | Sagad | Temporal | LangGraph Checkpointers | MCP Auth Gateways |
-| :--- | :--- | :--- | :--- | :--- |
-| Multi-system external rollback | Declarative OCS compensators + `strict_cas` + DLQ | Custom hand-coded activities | Rewinds chat state only | None |
-| Irreversible action gating | Native durable `AWAITING_GATE` + `delayed_recall` outbox | Manual signal/timer code | Basic in-process interrupts | Static allow/deny ACLs |
-| Pre-flight dry-run & fuzzing | Built-in `sagactl plan` + `sagactl fuzz` | None | None | None |
-| Audit trail | Single-tx HMAC-SHA256 hash chain + offline verifier | Mutable event history | State blobs | Request access logs |
-
----
-
-## Reliability & Benchmarks
-
-- **Crash recovery (`make chaos`):** Verified across 20 out-of-process mid-flight daemon kills (`tests/chaos/`) with zero duplicate Stripe mutations and 100% HMAC audit integrity.
-- **Measured overhead (`make bench`):**
-  - `policy-engine` evaluation: `187.4 ns/op` (`336 B/op`, `4 allocs/op`)
-  - End-to-end `sagad-gateway` + SQLite WAL (`n=200`, instant loopback target): `p50=21.11ms`, `p95=27.15ms`, `p99=30.05ms`
-  - See [`benchmarks/README.md`](benchmarks/README.md) for hardware details and how to run the PostgreSQL 16 variant.
-
----
-
-## Production Operations, MCP Drafting & Verification Suites
-
-### Built-in TLS 1.3, Off-Server Audit Anchors & Metrics
-
-- **Server-verified per-approver tokens:** Pass `--operator-tokens alice=tok_a,bob=tok_b` (`SAGAD_OPERATOR_TOKENS`) or `--operator-tokens-file <path>` (`SAGAD_OPERATOR_TOKENS_FILE`). Admin gRPC derives `operator_id` strictly from the authenticated token and rejects spoofed `--operator` claims with `PermissionDenied`.
-- **Honest `sagactl plan`:** Offline runs stamp initial before-states with `[SYNTHETIC]` (`"state_source": "synthetic"` in `--json`). Pass `--live-preflight` (and `--allow-private-network` for local targets) to seed initial state from read-only `preflight` probes without executing `forward` or `compensate`.
-- **Cumulative policy caps:** Rules in `policy.sagad.io/v1alpha1` support optional `cumulativeLimit` (`field`, `maxTotal`, `scope: "run" | "entity"`, `groupByField`, `window`, `action: "GATE_APPROVAL" | "DENY"`).
-- **HTTP CAS TOCTOU note:** Over HTTP APIs without conditional write headers, `strict_cas` is a read-then-write check and cannot prevent a concurrent write arriving between `preflight` and `forward`/`compensate`. Prefer Postgres SQL `WHERE` CAS or set `driftCheck.etagPath` + `driftCheck.ifMatchHeader` on APIs supporting `If-Match` / HTTP `412 Precondition Failed`.
-- **TLS 1.3:** Enable built-in TLS on the Agent MCP HTTP listener (`--tls-cert` / `--tls-key`, or `SAGAD_TLS_CERT` / `SAGAD_TLS_KEY`) and the Admin gRPC listener (`--admin-tls-cert` / `--admin-tls-key`, or `SAGAD_ADMIN_TLS_CERT` / `SAGAD_ADMIN_TLS_KEY`). Both enforce `tls.VersionTLS13` minimum and fail closed if only one of cert/key is supplied.
-- **Custom CA verification:** Pass `--ca-cert <pem>` (or `SAGAD_CA_CERT`) to `sagactl`, or `ca_cert="<pem>"` to `SagadClient(...)` in Python.
-- **Off-server audit hash anchors:** Configure `--audit-anchor-file <path>` (`SAGAD_AUDIT_ANCHOR_FILE`) and/or `--audit-anchor-webhook <https-url>` (`SAGAD_AUDIT_ANCHOR_WEBHOOK`) to emit signed terminal-state checkpoints. Verify against them with:
-  ```bash
-  sagactl audit verify <run_id> --db sagad.db --anchor-file /mnt/audit/anchors.jsonl
-  sagactl audit verify <run_id> --db sagad.db --expected-head-hash <hex>
-  ```
-- **Prometheus `/metrics`:** Pass `--metrics-addr 127.0.0.1:9100` (`SAGAD_METRICS_ADDR`) to expose `sagad_steps_total`, `sagad_rollbacks_total`, `sagad_dlq_entries_total`, `sagad_unknown_reconciliations_total`, and `sagad_step_duration_seconds`.
-
-### Wrapping Existing MCP Servers (`driver: mcp`) & Verify-Gated Drafting
-
-```bash
-# Draft conservative, unverified OCS v0.1 manifests from an upstream MCP server or OpenAPI spec
-sagactl draft --mcp-url https://mcp.example.com/mcp --out ./manifests
-sagactl draft --openapi ./openapi.yaml --out ./manifests
-
-# Run the 6-phase fault verifier and stamp manifest SHA-256 on full pass
-sagactl verify --manifest ./manifests/issues_create.yaml --input sample.json --stamp
-
-# Enforce verified-only write manifests at load or validation time
-sagactl validate --strict ./manifests
-sagad --manifests ./manifests --require-verified-manifests
-```
-
-### Multi-API Verification Suites
-
-```bash
-sagactl verify --suite examples/verify-suite/suite.yaml --report-out verify-report.md
-make verify-live  # runs env-gated tests when SAGAD_STRIPE_TEST_KEY / SAGAD_TEST_POSTGRES_DSN / SAGAD_GITHUB_TEST_TOKEN are set
-```
-
----
-
-## Contributing
-
-Contributions are welcome, especially new **OCS v0.1 compensator manifests** under `compensators/`.
-
-- Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md).
-- Run `make check-boundary`, `make lint`, and `make test` before opening a pull request.
-- Open an issue with the **OCS Connector** template to propose or contribute a new SaaS/database compensator.
-
----
-
-## License
-
-The Sagad core engine (`cmd/`, `packages/core/`, `schemas/`, `compensators/`, `proto/`, and `sdks/`) is licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).
-
-Commercial governance modules under `packages/ee/` (multi-tenant approval Control Room UI, SAML/SCIM, managed compliance vaults, and enterprise connector packs) are licensed separately. Core has zero dependencies on commercial code—enforced automatically in CI via `make check-boundary`.
-
-## Contract Fault Verification (`sagactl verify`)
-
-Run the deterministic 6-phase fault-injection contract verifier against a sandbox before trusting an undo path in production:
-
-```bash
-# OCS manifest mode
-sagactl verify --manifest compensators/stripe/customer_balance_credit.yaml --input sample.json --target-url http://127.0.0.1:9999
-
-# Standalone upstream MCP tool-pair mode
-sagactl verify --mcp-url http://127.0.0.1:8080/mcp --action-tool create_credit --undo-tool reverse_credit --probe-tool get_credit --input sample.json
-
-# Machine-readable outputs for CI
-sagactl verify --manifest compensators/stripe/refund_create.yaml --input sample.json --json
-sagactl verify --manifest compensators/stripe/refund_create.yaml --input sample.json --markdown
-```
-
-Exit codes: `0` (all applicable phases passed), `2` (safety invariant failed), `1` (CLI/config/transport error).
-
-### Reusable GitHub Action
-
-```yaml
-- uses: ArulSrivastva/Sagad@master
+- uses: ArulSrivastva/Sagad@v0.3.1
   with:
     manifests: compensators/
     verify-manifest: compensators/stripe/customer_balance_credit.yaml
-    input-file: sample.json
-    target-url: http://127.0.0.1:9999
+    input-file: test/sample_input.json
+    torture: true
+    leftovers-out: reports/leftovers.json
+    junit-out: reports/sagad-verify.xml
+    comment-on-pr: true
+    github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
+
+For standalone upstream MCP servers without OCS YAML, pass `mcp-url`, `action-tool`, `undo-tool`, and optional `probe-tool`. For zero-YAML shell/REST testing, pass `probe-cmd`, `act-cmd`, `undo-cmd`, and optional `concurrent-act-cmd`. See [`action.yml`](action.yml) for all inputs and outputs.
+
+---
+
+## What `sagactl verify` Crash-Tests
+
+| Fault Phase | What It Proves |
+| :--- | :--- |
+| `HAPPY_PATH_ROUNDTRIP` | Forward mutation commits and rollback restores exact pre-run state (`COMPENSATED`). |
+| `CLIENT_RETRY_DEDUP` | Duplicate forward calls with the same client call key apply at most 1 mutation. |
+| `MID_FORWARD_TIMEOUT_UNKNOWN` | Dropped post-write responses enter `UNKNOWN` and fail safe (never falsely skipped). |
+| `CONCURRENT_DRIFT_CAS` | Out-of-band target edits trigger `strict_cas` / `dlq_entries` without silent overwrite. |
+| `MID_COMPENSATE_CRASH_RECOVERY` | Crashes during rollback recover cleanly via lease reaping with zero double-reversal. |
+| `GUARD_OR_GATE_BOUNDARY` | `reversibilityGuard` violations and `irreversible` tools escalate instead of claiming `COMPENSATED`. |
+| `LATE_UNDO_REPLAY` | `--torture`: Replays undo after key expiry (`SAGAD_REPLAY_EXPIRED_KEY=1`) to catch double-reversals. |
+| `ODD_INPUTS_AND_CHAINS` | `--torture`: Tests `9007199254740993` (`int64` vs `float64`), `0`, `-1`, Unicode/emojis, and seeded LIFO chains. |
+| `CONCURRENT_AGENT_SURVIVAL` | `--concurrent-act`: Interleaves Agent B writes to catch blind `S0` snapshot overwrites. |
+| `MIDFLIGHT_PERMISSION_REVOKE` | `--torture`: Injects HTTP 401/403 (`SAGAD_SIMULATE_REVOKE_AUTH=1`) to catch silent swallows vs `UNDO_PERMISSION_DENIED` + Leftovers Report. |
+
+Exit codes: `0` (all applicable phases passed), `2` (safety invariant failed + optional `--leftovers-out`), `1` (CLI/config/transport error). Use `--suite examples/verify-suite/suite.yaml --report-out report.md` (with target credentials/mock URLs configured; see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)) to benchmark multiple APIs in one run. Verified nightly/manually against real `postgres:16`, Stripe Sandbox, and GitHub REST API via [`sandbox-verify.yml`](.github/workflows/sandbox-verify.yml) and [`nightly-verify.yml`](.github/workflows/nightly-verify.yml).
+
+---
+
+## Draft, Verify, Then Proxy
+
+```bash
+# 1. Draft conservative, unverified OCS v0.1 manifests from MCP or OpenAPI
+sagactl draft --mcp-url https://mcp.example.com/mcp --out ./manifests
+#    (or: sagactl draft --openapi ./openapi.yaml --out ./manifests)
+
+# 2. Run the 6-phase verifier and stamp canonical SHA-256 on full pass
+sagactl verify --manifest ./manifests/issues_create.yaml --input sample.json --stamp
+
+# 3. Start the fail-closed daemon rejecting unverified or modified write manifests
+sagad --manifests ./manifests --require-verified-manifests
+```
+
+For full daemon configuration (`undo_preflight`, `undoable_until`, `sagactl tool status|reset`, TLS 1.3, per-approver tokens, audit anchors, Prometheus `/metrics`, `cumulativeLimit`, and quickstarts), see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
+
+---
+
+## Install Channels
+
+| Channel | Command / Location |
+| :--- | :--- |
+| Go CLI / Daemon | `go install github.com/ArulSrivastva/Sagad/cmd/sagactl@latest` / `.../cmd/sagad@latest` |
+| Python SDK (`sagad`, zero deps) | `pip install sagad` |
+| Container Image | `ghcr.io/arulsrivastva/sagad:latest` |
+| Release Binaries | [GitHub Releases](https://github.com/ArulSrivastva/Sagad/releases/latest) (Linux/macOS/Windows, amd64/arm64) |
+
+---
+
+## Honest Guarantees & Boundaries
+
+- **HTTP CAS TOCTOU window:** Over HTTP APIs without conditional write headers, `strict_cas` is a read-then-write check and cannot prevent a concurrent write between `preflight` and `forward`/`compensate`. Use PostgreSQL SQL `WHERE` + `RowsAffected == 0` CAS or configure `driftCheck.etagPath` + `driftCheck.ifMatchHeader` (`If-Match` / HTTP `412`).
+- **Irreversible actions cannot be undone:** Emails, payouts, and SMS cannot be rolled back; Sagad enforces durable commit gates (`AWAITING_GATE`) and delayed recall outboxes and never claims `COMPENSATED` on exposed side effects.
+- **Off-server audit anchoring required against host compromise:** Local HMAC-SHA256 chains detect row tampering, but detecting full DB replacement requires `--audit-anchor-webhook` or `--audit-anchor-file`.
+- **More reading:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md), [`docs/architecture.md`](docs/architecture.md), [`docs/ocs-v0.1.md`](docs/ocs-v0.1.md), and [`benchmarks/README.md`](benchmarks/README.md).
+
+---
+
+## Contributing & License
+
+Contributions are welcome via open tiered issues (`level-1`, `level-2`, `level-3`). Comment to get assigned before opening a PR; unsolicited typo/formatting PRs are closed without points. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md).
+
+The Sagad core engine (`cmd/`, `packages/core/`, `schemas/`, `compensators/`, `proto/`, and `sdks/`) is licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).

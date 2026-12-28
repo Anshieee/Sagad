@@ -2,9 +2,22 @@
 
 Thank you for contributing to Sagad.
 
+## Issue Assignment & Quality Policy (Strictly Enforced)
+
+1. **Get assigned before opening a PR.** Comment on an existing issue and wait for a maintainer to assign you before starting work. Unassigned PRs will be closed without review.
+2. **No unsolicited typo, formatting, or cosmetic PRs.** Pull requests that only fix minor typos, whitespace, or style without solving an assigned issue will be **closed without points or credit**.
+3. **All 5 CI checks must pass.** Every PR must be green across `lint-and-boundary`, `test-unit-race`, `test-python-sdk`, `test-quickstart-e2e`, and `test-verify-harness`.
+4. **Explain *why* your change works.** PR descriptions must clearly explain the root cause or design choice, why the fix/feature works, and include real test output.
+
+## Issue Difficulty Tiers
+
+- **`level-1` (Easy / Base Camp):** Small CLI/output flags, framework integration recipes, docs/demo assets.
+- **`level-2` (Medium / Ascent):** New OCS connectors with strict wire-shape mock tests, transport adapters (`stdio` MCP).
+- **`level-3` (Hard / Summit):** Cross-system fault injection, SDKs (`sdks/typescript`), human-in-the-loop Decision Cards.
+
 ## Prerequisites
 
-- Go 1.26+
+- Go 1.26+ (Docker / Linux CI recommended for `-race` verification)
 - Python 3.10+ (for `sdks/python` tests)
 - Optional: Docker (for running PostgreSQL 16 integration tests locally; CI runs them automatically)
 
@@ -24,12 +37,8 @@ go vet ./...
 go test -race -count=1 -p=1 -cover ./...
 go test -race -count=1 -v ./tests/chaos/...
 PYTHONPATH=sdks/python/src python -m unittest discover -s sdks/python/tests -v
-```
-
-Verify the open-core boundary:
-
-```bash
 make check-boundary
+make audit   # Linux/macOS (requires deadcode, govulncheck, golangci-lint)
 ```
 
 ## Pull Request & Commit Conventions

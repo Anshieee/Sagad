@@ -26,7 +26,7 @@ import (
 )
 
 // Version is overridden at link time via -ldflags "-X main.Version=...".
-var Version = "v0.1.0-alpha"
+var Version = "dev"
 
 type validateReport struct {
 	FilesChecked int                   `json:"files_checked"`
@@ -36,9 +36,11 @@ type validateReport struct {
 
 func versionString() string {
 	v := Version
-	if v == "v0.1.0-alpha" {
-		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
-			v = info.Main.Version
+	if v == "" || v == "dev" {
+		if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			v = bi.Main.Version
+		} else {
+			v = "dev"
 		}
 	}
 	return fmt.Sprintf("sagactl %s", v)
@@ -64,6 +66,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 
 	root.AddCommand(newValidateCmd())
 	root.AddCommand(newVerifyCmd())
+	root.AddCommand(newDemoCmd())
 	root.AddCommand(newDraftCmd())
 	root.AddCommand(newAddCmd())
 	root.AddCommand(newPlanCmd())
@@ -76,6 +79,9 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(newRollbackCmd())
 	root.AddCommand(newDLQCmd())
 	root.AddCommand(newWatchCmd())
+	root.AddCommand(newPRCommentCmd())
+	root.AddCommand(newScoreCmd())
+	root.AddCommand(newToolCmd())
 	return root
 }
 

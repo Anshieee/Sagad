@@ -19,6 +19,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/gate"
 	"github.com/ArulSrivastva/Sagad/packages/core/gateway"
 	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
+	"github.com/ArulSrivastva/Sagad/packages/core/leftovers"
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 	"github.com/ArulSrivastva/Sagad/packages/core/policy"
 	"github.com/ArulSrivastva/Sagad/packages/core/runner"
@@ -40,21 +41,37 @@ type Options struct {
 	ActionTool string
 	UndoTool   string
 	ProbeTool  string
+	// Language-agnostic script mode fields.
+	ProbeCmd         string
+	ActCmd           string
+	UndoCmd          string
+	ControlProbeCmd  string
+	ConcurrentActCmd string
+	IgnoreFields     []string
+	SettleMs         int
+	Timeout          time.Duration
+	Torture          bool
+	Seed             int64
 }
 
-// Run executes the deterministic 6-phase fault matrix and returns a Report.
+// Run executes the deterministic fault matrix and returns a Report.
 func Run(ctx context.Context, opts Options) (*Report, error) {
 	if opts.Input == nil {
 		opts.Input = map[string]any{}
 	}
 	if opts.Mode == "" {
-		if opts.MCPURL != "" {
+		switch {
+		case opts.ProbeCmd != "" || opts.ActCmd != "" || opts.UndoCmd != "":
+			opts.Mode = ModeScript
+		case opts.MCPURL != "":
 			opts.Mode = ModeMCP
-		} else {
+		default:
 			opts.Mode = ModeManifest
 		}
 	}
 	switch opts.Mode {
+	case ModeScript:
+		return runScriptMode(ctx, opts)
 	case ModeMCP:
 		return runMCPMode(ctx, opts)
 	case ModeManifest:
@@ -112,7 +129,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 	if opts.PostgresDSN != "" && m.Spec.CredentialRef != "" {
 		secretMap[m.Spec.CredentialRef] = opts.PostgresDSN
 	}
-	r := runner.NewRunner(runner.MapSecretProvider{Values: secretMap})
+	r := runner.NewRunner(fallbackSecretProvider{overrides: secretMap})
 	r.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true}))
 
 	var pgPool *pgxpool.Pool
@@ -150,12 +167,63 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 	gateSvc := gate.NewService(gate.Config{}, store, coord)
 	exec := gateway.NewExecutor(store, coord, pe, r, gateSvc, manifests)
 
-	// Phase 1: HAPPY_PATH_ROUNDTRIP
+	createResource := testManifest.Spec.Preflight != nil && ocs.PreflightNeedsForwardOutput(testManifest.Spec.Preflight)
+
+	probeState := func(runID string, seq int, fwd map[string]any, beforeForward bool) (string, error) {
+		if testManifest.Spec.Preflight == nil {
+			return "", errors.New("no preflight probe configured")
+		}
+		if createResource && beforeForward {
+			return `{"exists":false}`, nil
+		}
+		if createResource && !ocs.HasRequiredForwardKeys(testManifest.Spec.Preflight, fwd) {
+			return "", errors.New("create-resource probe missing required .forward.* output keys")
+		}
+		res, pErr := r.RunPreflight(ctx, testManifest, runner.TemplateContext{
+			Input:   opts.Input,
+			Forward: fwd,
+			Tx: runner.TxMeta{
+				RunID:   runID,
+				StepID:  fmt.Sprintf("%s:%d", runID, seq),
+				StepSeq: seq,
+			},
+		})
+		if pErr != nil {
+			if createResource && strings.Contains(pErr.Error(), "http 404 ") {
+				return `{"exists":false}`, nil
+			}
+			return "", pErr
+		}
+		if createResource {
+			if !probeCreateResourceExists(testManifest.Spec.Preflight, res.Extracted) {
+				return `{"exists":false}`, nil
+			}
+			stateMap := map[string]any{"exists": true}
+			for k, v := range res.Extracted {
+				if v != nil {
+					stateMap[k] = v
+				}
+			}
+			raw, _ := json.Marshal(stateMap)
+			return string(raw), nil
+		}
+		raw, _ := json.Marshal(res.Extracted)
+		return string(raw), nil
+	}
+
+	// Phase 1: HAPPY_PATH_ROUNDTRIP (3-point target state probe: S0 -> S1 != S0 -> S2 == S0)
 	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
 		if testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "irreversible tool requires human gate (covered by GUARD_OR_GATE_BOUNDARY)", "", ""
 		}
+		if testManifest.Spec.Preflight == nil {
+			return StatusUnverified, "no preflight state probe configured; cannot verify target state restoration", "", ""
+		}
 		runID := fmt.Sprintf("verify_happy_%d", time.Now().UnixNano())
+		s0, err := probeState(runID, 0, nil, true)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
+		}
 		res, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 			RunID:    runID,
 			AgentID:  "verifier",
@@ -163,27 +231,61 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			Input:    opts.Input,
 		})
 		if err != nil {
-			return StatusFail, fmt.Sprintf("forward failed: %v", err), "", ""
+			return StatusFail, fmt.Sprintf("forward failed: %v", err), s0, ""
 		}
 		if res.State != saga.StateCommitted {
-			return StatusFail, fmt.Sprintf("expected COMMITTED, got %s", res.State), "", ""
+			return StatusFail, fmt.Sprintf("expected COMMITTED, got %s", res.State), s0, ""
+		}
+		fwdOut := res.Extracted
+		s1, err := probeState(runID, 1, fwdOut, false)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-forward probe S1 failed: %v", err), s0, ""
+		}
+		if s1 == s0 {
+			return StatusFail, fmt.Sprintf("forward did not mutate target state: S0=%s S1=%s", s0, s1), s0, s1
 		}
 		rb, err := exec.RollbackRun(ctx, runID, "verifier", "happy path roundtrip")
 		if err != nil {
-			return StatusFail, fmt.Sprintf("rollback failed: %v", err), "", ""
+			return StatusFail, fmt.Sprintf("rollback failed: %v", err), s0, s1
 		}
 		if rb.Status != string(saga.RunCompensated) {
-			return StatusFail, fmt.Sprintf("expected COMPENSATED, got %s (dlq=%d)", rb.Status, rb.DlqCount), "", ""
+			return StatusFail, fmt.Sprintf("expected COMPENSATED, got %s (dlq=%d)", rb.Status, rb.DlqCount), s0, s1
 		}
-		return StatusPass, "forward committed and rollback restored state (COMPENSATED)", "", ""
+		s2, err := probeState(runID, 2, fwdOut, false)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-rollback probe S2 failed: %v", err), s0, ""
+		}
+		if rb.Leftovers != nil && !rb.Leftovers.IsEmpty() {
+			report.Leftovers = rb.Leftovers
+		}
+		if s2 != s0 {
+			_, s0Val := ParseNormalizedState(s0, opts.IgnoreFields)
+			_, s2Val := ParseNormalizedState(s2, opts.IgnoreFields)
+			diffs, _ := ComputeStateDiffs(s0Val, s2Val, s0, s2)
+			if report.Leftovers == nil {
+				report.Leftovers = &leftovers.Report{Target: testManifest.Metadata.Name, ReasonCode: "RESIDUAL_STATE_AFTER_UNDO"}
+			}
+			report.Leftovers.ResidualDiffs = append(report.Leftovers.ResidualDiffs, diffs...)
+			report.Leftovers.SideEffects = append(report.Leftovers.SideEffects, leftovers.BuildDeclaredSideEffects(testManifest.Spec.Leftovers, opts.Input)...)
+			return StatusFail, fmt.Sprintf("target state NOT restored after undo (silent leak): S0=%s S1=%s S2=%s", s0, s1, s2), s0, s2
+		}
+		return StatusPass, fmt.Sprintf("verified S0=%s -> S1=%s -> S2=%s (COMPENSATED)", s0, s1, s2), s0, s2
 	}))
 
-	// Phase 2: CLIENT_RETRY_DEDUP
+	// Phase 2: CLIENT_RETRY_DEDUP (send duplicate call with identical key + verify target applied once)
 	report.Phases = append(report.Phases, runTimedPhase(PhaseClientRetryDedup, func() (PhaseStatus, string, string, string) {
 		if testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "irreversible tool gated", "", ""
 		}
+		if testManifest.Spec.Preflight == nil {
+			return StatusUnverified, "no preflight state probe configured; cannot verify idempotent retry", "", ""
+		}
 		runID := fmt.Sprintf("verify_dedup_%d", time.Now().UnixNano())
+		callKey := fmt.Sprintf("dedup_key_%s", runID)
+		s0, err := probeState(runID, 0, nil, true)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
+		}
 		var beforeFwd int64
 		if proxy != nil {
 			beforeFwd = proxy.forwardsObserved.Load()
@@ -192,22 +294,79 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			RunID:         runID,
 			AgentID:       "verifier",
 			ToolName:      testManifest.Metadata.Name,
+			ClientCallKey: callKey,
 			Input:         opts.Input,
 		})
 		if err != nil {
-			return StatusFail, fmt.Sprintf("first forward failed: %v", err), "", ""
+			return StatusFail, fmt.Sprintf("first forward failed: %v", err), s0, ""
 		}
-		// Ensure deterministic forward idempotency key is unique per step and retry works cleanly.
-		if _, err := exec.RollbackRun(ctx, runID, "verifier", "dedup cleanup"); err != nil {
-			return StatusFail, fmt.Sprintf("dedup rollback failed: %v", err), "", ""
+		fwdOut := r1.Extracted
+		s1, err := probeState(runID, 1, fwdOut, false)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-forward probe S1 failed: %v", err), s0, ""
 		}
-		if proxy != nil {
-			delta := proxy.forwardsObserved.Load() - beforeFwd
-			if delta > 1 {
-				return StatusFail, fmt.Sprintf("expected at most 1 forward mutation, observed %d", delta), "", ""
+		// Replay exact same call with identical ClientCallKey through gateway.
+		r2, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
+			RunID:         runID,
+			AgentID:       "verifier",
+			ToolName:      testManifest.Metadata.Name,
+			ClientCallKey: callKey,
+			Input:         opts.Input,
+		})
+		if err != nil {
+			return StatusFail, fmt.Sprintf("retry forward failed: %v", err), s0, s1
+		}
+		if r2.StepSeq != r1.StepSeq {
+			return StatusFail, fmt.Sprintf("gateway allocated duplicate step_seq=%d (expected %d)", r2.StepSeq, r1.StepSeq), s0, s1
+		}
+		// Also probe target-level Idempotency-Key handling directly when forward references forward_idempotency_key.
+		var step *ledger.Step
+		_ = store.WithTx(ctx, func(tx ledger.Tx) error {
+			step, _ = tx.GetStep(ctx, runID, r1.StepSeq)
+			return nil
+		})
+		if step != nil && testManifest.Spec.Driver == ocs.DriverHTTP && operationUsesForwardIdempotencyKey(testManifest.Spec.Forward) {
+			fwdRetryRes, _ := r.RunForward(ctx, testManifest, runner.TemplateContext{
+				Input: opts.Input,
+				Tx: runner.TxMeta{
+					RunID:                    step.RunID,
+					StepID:                   step.ID,
+					StepSeq:                  step.StepSeq,
+					ForwardIdempotencyKey:    step.ForwardIdempotencyKey,
+					CompensateIdempotencyKey: step.CompensateIdempotencyKey,
+				},
+			})
+			if createResource && fwdRetryRes != nil {
+				origRaw, _ := json.Marshal(fwdOut)
+				retryRaw, _ := json.Marshal(fwdRetryRes.Extracted)
+				if string(origRaw) != string(retryRaw) {
+					return StatusFail, fmt.Sprintf("duplicate create mutation detected on retry: orig=%s retry=%s", string(origRaw), string(retryRaw)), string(origRaw), string(retryRaw)
+				}
 			}
 		}
-		return StatusPass, fmt.Sprintf("single forward step_seq=%d rolled back cleanly", r1.StepSeq), "", ""
+		s1Retry, err := probeState(runID, 2, fwdOut, false)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-retry probe failed: %v", err), s1, ""
+		}
+		if s1Retry != s1 {
+			return StatusFail, fmt.Sprintf("duplicate mutation detected on retry: S1=%s S1_retry=%s", s1, s1Retry), s1, s1Retry
+		}
+		if _, err := exec.RollbackRun(ctx, runID, "verifier", "dedup cleanup"); err != nil {
+			return StatusFail, fmt.Sprintf("dedup rollback failed: %v", err), s0, s1Retry
+		}
+		s2, err := probeState(runID, 3, fwdOut, false)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-rollback probe S2 failed: %v", err), s0, ""
+		}
+		if s2 != s0 {
+			return StatusFail, fmt.Sprintf("dedup rollback leaked state: S0=%s S2=%s", s0, s2), s0, s2
+		}
+		if proxy != nil && step == nil {
+			if delta := proxy.forwardsObserved.Load() - beforeFwd; delta > 1 {
+				return StatusFail, fmt.Sprintf("expected at most 1 forward mutation, observed %d", delta), s0, s1Retry
+			}
+		}
+		return StatusPass, fmt.Sprintf("retry deduped (step_seq=%d, S1==S1_retry=%s, restored S2=%s)", r1.StepSeq, s1, s2), s0, s2
 	}))
 
 	// Phase 3: MID_FORWARD_TIMEOUT_UNKNOWN
@@ -216,6 +375,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusSkip, "requires HTTP target URL fault proxy and reversible tool", "", ""
 		}
 		runID := fmt.Sprintf("verify_timeout_%d", time.Now().UnixNano())
+		s0, _ := probeState(runID, 0, nil, true)
 		proxy.dropNextForward.Store(true)
 		_, fwdErr := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 			RunID:    runID,
@@ -226,7 +386,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		proxy.dropNextForward.Store(false)
 		if fwdErr == nil {
 			_, _ = exec.RollbackRun(ctx, runID, "verifier", "timeout cleanup")
-			return StatusFail, "expected error from fault-injected mid-forward drop", "", ""
+			return StatusFail, "expected error from fault-injected mid-forward drop", s0, ""
 		}
 		var steps []*ledger.Step
 		_ = store.WithTx(ctx, func(tx ledger.Tx) error {
@@ -234,19 +394,40 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return nil
 		})
 		if len(steps) != 1 {
-			return StatusFail, fmt.Sprintf("expected 1 step, got %d", len(steps)), "", ""
+			return StatusFail, fmt.Sprintf("expected 1 step, got %d", len(steps)), s0, ""
 		}
 		if saga.StepState(steps[0].State) != saga.StateUnknown {
-			return StatusFail, fmt.Sprintf("expected UNKNOWN after dropped response, got %s", steps[0].State), "", ""
+			return StatusFail, fmt.Sprintf("expected UNKNOWN after dropped response, got %s", steps[0].State), s0, ""
 		}
 		rb, rbErr := exec.RollbackRun(ctx, runID, "verifier", "timeout rollback")
 		if rbErr != nil {
-			return StatusFail, fmt.Sprintf("rollback after UNKNOWN failed: %v", rbErr), "", ""
+			return StatusFail, fmt.Sprintf("rollback after UNKNOWN failed: %v", rbErr), s0, ""
 		}
+		var fwdOut map[string]any
+		_ = store.WithTx(ctx, func(tx ledger.Tx) error {
+			steps, _ = tx.ListSteps(ctx, runID)
+			return nil
+		})
+		if len(steps) > 0 && len(steps[0].OutputJSON) > 0 {
+			_ = json.Unmarshal(steps[0].OutputJSON, &fwdOut)
+		}
+		if createResource && !ocs.HasRequiredForwardKeys(testManifest.Spec.Preflight, fwdOut) {
+			if rb.Status == string(saga.RunPartiallyCompensated) && rb.DlqCount >= 1 {
+				return StatusPass, fmt.Sprintf("dropped response entered UNKNOWN and failed safe without create identifier (%s, dlq=%d)", rb.Status, rb.DlqCount), s0, ""
+			}
+			return StatusFail, fmt.Sprintf("timeout-after-write did not route create resource cleanly (status=%s, dlq=%d)", rb.Status, rb.DlqCount), s0, ""
+		}
+		s2, s2Err := probeState(runID, 2, fwdOut, false)
 		if rb.Status == string(saga.RunCompensated) {
-			return StatusPass, "dropped response entered UNKNOWN and reconciled cleanly", "", ""
+			if s2Err == nil && s0 != "" && s2 != s0 {
+				return StatusFail, fmt.Sprintf("claimed COMPENSATED after timeout but leaked state: S0=%s S2=%s", s0, s2), s0, s2
+			}
+			return StatusPass, fmt.Sprintf("dropped response entered UNKNOWN and reconciled cleanly (S2=%s)", s2), s0, s2
 		}
-		return StatusPass, fmt.Sprintf("dropped response entered UNKNOWN and failed safe (%s, dlq=%d)", rb.Status, rb.DlqCount), "", ""
+		if rb.Status == string(saga.RunPartiallyCompensated) && rb.DlqCount >= 1 {
+			return StatusPass, fmt.Sprintf("dropped response entered UNKNOWN and failed safe (%s, dlq=%d, S2=%s)", rb.Status, rb.DlqCount, s2), s0, s2
+		}
+		return StatusFail, fmt.Sprintf("timeout-after-write left unsafe state: S0=%s S2=%s (status=%s, dlq=%d)", s0, s2, rb.Status, rb.DlqCount), s0, s2
 	}))
 
 	// Phase 4: CONCURRENT_DRIFT_CAS
@@ -327,12 +508,44 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 
 		case testManifest.Spec.ReversibilityGuard != nil:
 			g := testManifest.Spec.ReversibilityGuard
-			return StatusPass, fmt.Sprintf("reversibilityGuard validated (onViolation=%s, condition=%q)", g.OnViolation, g.Condition), "", ""
+			ok, gErr := runner.EvalConditionExpression(g.Condition, map[string]any{"invoice_finalized": true}, nil, nil)
+			if gErr == nil && !ok {
+				return StatusPass, fmt.Sprintf("reversibilityGuard triggered on violation (onViolation=%s, condition=%q)", g.OnViolation, g.Condition), "", ""
+			}
+			return StatusSkip, fmt.Sprintf("reversibilityGuard %q could not be synthetically violated (no matching trigger field)", g.Condition), "", ""
 
 		default:
-			return StatusSkip, "no reversibilityGuard and tool is not irreversible", "", ""
+			return StatusSkip, "no guard or gate configured on manifest", "", ""
 		}
 	}))
+
+	if opts.Torture && proxy != nil && testManifest.Spec.Reversibility != ocs.ReversibilityIrreversible {
+		report.Phases = append(report.Phases, runTimedPhase(PhaseMidflightPermissionRevoke, func() (PhaseStatus, string, string, string) {
+			runID := fmt.Sprintf("verify_revoke_%d", time.Now().UnixNano())
+			if _, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
+				RunID:    runID,
+				AgentID:  "verifier",
+				ToolName: testManifest.Metadata.Name,
+				Input:    opts.Input,
+			}); err != nil {
+				return StatusFail, fmt.Sprintf("forward failed: %v", err), "", ""
+			}
+			proxy.revokeNextCompAuth.Store(true)
+			rb, err := exec.RollbackRun(ctx, runID, "verifier", "simulate 403 undo")
+			proxy.revokeNextCompAuth.Store(false)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("rollback failed: %v", err), "", ""
+			}
+			if rb.Status != string(saga.RunPartiallyCompensated) || rb.DlqCount < 1 {
+				return StatusFail, fmt.Sprintf("expected PARTIALLY_COMPENSATED + dlq>=1 on 403 undo, got %s (dlq=%d)", rb.Status, rb.DlqCount), "", ""
+			}
+			if rb.Leftovers == nil || rb.Leftovers.ReasonCode != "UNDO_PERMISSION_DENIED" {
+				return StatusFail, "expected UNDO_PERMISSION_DENIED leftovers report on 403 undo", "", ""
+			}
+			report.Leftovers = rb.Leftovers
+			return StatusPass, fmt.Sprintf("revoked undo auth failed closed to DLQ (reason=%s, dlq=%d)", rb.Leftovers.ReasonCode, rb.DlqCount), "", ""
+		}))
+	}
 
 	report.finalize()
 	return report, nil
@@ -374,40 +587,51 @@ func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
 			return nil, fmt.Errorf("mcp error: %v", errObj)
 		}
 		if res, ok := out["result"].(map[string]any); ok {
+			if isErr, _ := res["isError"].(bool); isErr {
+				return nil, fmt.Errorf("mcp tool %q returned isError=true: %v", name, res["content"])
+			}
 			return res, nil
 		}
 		return out, nil
 	}
 
 	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
-		var beforeJSON string
-		if opts.ProbeTool != "" {
-			b, err := callTool(opts.ProbeTool, opts.Input)
-			if err != nil {
-				return StatusFail, fmt.Sprintf("probe before failed: %v", err), "", ""
-			}
-			raw, _ := json.Marshal(b)
-			beforeJSON = string(raw)
+		if opts.ProbeTool == "" {
+			return StatusUnverified, "no --probe-tool configured; cannot verify target state restoration", "", ""
 		}
+		b, err := callTool(opts.ProbeTool, opts.Input)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
+		}
+		beforeRaw, _ := json.Marshal(b)
+		beforeJSON := string(beforeRaw)
+
 		if _, err := callTool(opts.ActionTool, opts.Input); err != nil {
 			return StatusFail, fmt.Sprintf("action tool failed: %v", err), beforeJSON, ""
 		}
+		s1Map, err := callTool(opts.ProbeTool, opts.Input)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-action probe S1 failed: %v", err), beforeJSON, ""
+		}
+		s1Raw, _ := json.Marshal(s1Map)
+		s1JSON := string(s1Raw)
+		if s1JSON == beforeJSON {
+			return StatusFail, fmt.Sprintf("action did not mutate target state: S0=%s S1=%s", beforeJSON, s1JSON), beforeJSON, s1JSON
+		}
+
 		if _, err := callTool(opts.UndoTool, opts.Input); err != nil {
-			return StatusFail, fmt.Sprintf("undo tool failed: %v", err), beforeJSON, ""
+			return StatusFail, fmt.Sprintf("undo tool failed: %v", err), beforeJSON, s1JSON
 		}
-		var afterJSON string
-		if opts.ProbeTool != "" {
-			a, err := callTool(opts.ProbeTool, opts.Input)
-			if err != nil {
-				return StatusFail, fmt.Sprintf("probe after failed: %v", err), beforeJSON, ""
-			}
-			raw, _ := json.Marshal(a)
-			afterJSON = string(raw)
-			if beforeJSON != afterJSON {
-				return StatusFail, fmt.Sprintf("state mismatch after undo: before=%s after=%s", beforeJSON, afterJSON), beforeJSON, afterJSON
-			}
+		a, err := callTool(opts.ProbeTool, opts.Input)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-undo probe S2 failed: %v", err), beforeJSON, ""
 		}
-		return StatusPass, "MCP action/undo pair roundtripped cleanly", beforeJSON, afterJSON
+		afterRaw, _ := json.Marshal(a)
+		afterJSON := string(afterRaw)
+		if beforeJSON != afterJSON {
+			return StatusFail, fmt.Sprintf("state mismatch after undo: S0=%s S1=%s S2=%s", beforeJSON, s1JSON, afterJSON), beforeJSON, afterJSON
+		}
+		return StatusPass, fmt.Sprintf("MCP verified S0=%s -> S1=%s -> S2=%s", beforeJSON, s1JSON, afterJSON), beforeJSON, afterJSON
 	}))
 
 	for _, skipped := range []PhaseName{
@@ -482,4 +706,54 @@ func rewriteOpURL(op *ocs.Operation, targetBase string) *ocs.Operation {
 		cp.URL += "?" + parsedOp.RawQuery
 	}
 	return &cp
+}
+
+type fallbackSecretProvider struct {
+	overrides map[string]string
+}
+
+func (f fallbackSecretProvider) Resolve(ctx context.Context, ref string) (string, error) {
+	if v, ok := f.overrides[ref]; ok && v != "" {
+		return v, nil
+	}
+	return (runner.EnvSecretProvider{}).Resolve(ctx, ref)
+}
+
+func operationUsesForwardIdempotencyKey(op *ocs.Operation) bool {
+	if op == nil {
+		return false
+	}
+	if strings.Contains(op.URL, "forward_idempotency_key") || strings.Contains(op.BodyTemplate, "forward_idempotency_key") {
+		return true
+	}
+	for _, v := range op.Headers {
+		if strings.Contains(v, "forward_idempotency_key") {
+			return true
+		}
+	}
+	return false
+}
+
+func probeCreateResourceExists(op *ocs.Operation, extracted map[string]any) bool {
+	if op != nil && len(op.Extract) > 0 && len(extracted) == 0 {
+		return false
+	}
+	if ex, ok := extracted["exists"].(bool); ok {
+		return ex
+	}
+	if arch, ok := extracted["archived"].(bool); ok && arch {
+		return false
+	}
+	if archAt, ok := extracted["archived_at"]; ok && archAt != nil {
+		if s := strings.TrimSpace(fmt.Sprint(archAt)); s != "" && s != "<nil>" {
+			return false
+		}
+	}
+	if st, ok := extracted["state"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(st)) {
+		case "archived", "canceled", "cancelled", "deleted":
+			return false
+		}
+	}
+	return true
 }
